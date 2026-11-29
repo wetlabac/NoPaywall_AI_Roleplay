@@ -6,6 +6,8 @@ import { addOneMessage, saveChat } from "/script.js";
 const hostname = window.location.hostname;
 const DEFAULT_COMFY_URL = `http://${hostname}:8188`;
 const COMFY_URL_KEY = "deepgelbooru_comfy_url";
+const FAVORITE_TAGS_KEY = "ult_generation_favorite_tags";
+const DEFAULT_FAVORITE_TAGS = ["lace_stockings"];
 const REQUEST_TIMEOUT_MS = 180000;
 const ANALYZE_NODE_ID = "35";
 
@@ -221,6 +223,7 @@ function collectStrings(value, result = []) {
     return result;
 }
 
+
 function normalizeTag(tag) {
     return String(tag ?? "")
         .replace(/\\([()])/g, "$1")
@@ -231,117 +234,232 @@ function normalizeTag(tag) {
         .toLowerCase();
 }
 
-// Tags that identify a particular character or franchise rather than reusable scene content.
-// Add plain franchise labels here if the tagger emits them without the _(franchise) suffix.
+// Tags identifying characters or franchises rather than reusable scene content.
 const IDENTITY_TAG_BLOCKLIST = new Set([
-    // Examples: "genshin_impact", "fate_grand_order"
+    // Local fallback for character names missing from Danbooru.
+    "shihouin_yoruichi"
 ]);
 
 function isIdentityTag(tag, activeCharacterName = "") {
     const normalized = normalizeTag(tag);
     if (!normalized) return true;
 
-    const activeName = normalizeTag(activeCharacterName)
-        .replace(/[^\p{L}\p{N}]/gu, "");
-    const compactTag = normalized.replace(/[^\p{L}\p{N}]/gu, "");
-    if (activeName && compactTag === activeName) return true;
+    // Remove Danbooru-style franchise suffixes:
+    // character_name_(franchise)
+    const withoutFranchise = normalized.replace(/_\([^()]+\)$/, "");
 
-    // Danbooru character tags commonly look like character_name_(franchise_name).
+    const compact = value => value.replace(/[^\p{L}\p{N}]/gu, "");
+
+    const tagCompact = compact(withoutFranchise);
+    const fullName = compact(normalizeTag(activeCharacterName));
+
+    if (fullName && tagCompact === fullName) return true;
+
+    // Also remove individual parts of the active character's name.
+    // Example: Miyabi Hoshimi -> miyabi, hoshimi.
+    const nameParts = normalizeTag(activeCharacterName)
+        .split(/[_\s-]+/)
+        .map(compact)
+        .filter(part => part.length >= 3);
+
+    if (nameParts.includes(tagCompact)) return true;
+
     if (/_\([^()]+\)$/.test(normalized)) return true;
     if (IDENTITY_TAG_BLOCKLIST.has(normalized)) return true;
+
     return false;
 }
 
-function extractTags(entry) {
+// Appearance tags are excluded from imported scene tags.
+// Variation relies on the active character LoRA for identity and appearance.
+function isAppearanceTag(tag) {
+    const t = normalizeTag(tag);
+
+    const appearancePatterns = [
+        // Hair, hairstyle and hair ornaments
+        /(^|_)(hair|hairstyle|bangs|fringe|braid|twintail|ponytail|ahoge|drill_hair|sidelocks|hair_flower|hair_bow|hair_ribbon|hair_ornament|hair_accessory|hairband|headband|hairclip|hairpin)(_|$)/,
+
+        // Eyes, face, makeup and facial traits
+        /(^|_)(eyes|eye|eye_color|eyebrows|eyebrow|eyelashes|eyelids|pupils|heterochromia|freckles|mole|beauty_mark|makeup|lipstick|blush|fangs|teeth|face|facial|nose|mouth|lips)(_|$)/,
+
+        // Skin, body and proportions
+        /(^|_)(skin|skin_tone|pale_skin|dark_skin|tan|body|body_shape|curvy|muscular|slim|slender|petite|tall|short|breasts|breast|bust|chest|cleavage|hips|hip|butt|buttocks|thighs|thigh|waist|ass|abs|腹)(_|$)/,
+
+        // Fantasy anatomy and species traits
+        /(^|_)(horn|horns|antlers|demon|devil|oni|succubus|incubus|angel|demon_girl|animal_ears|cat_ears|fox_ears|elf_ears|pointy_ears|ears|wings|tail|halo|aura|fur|scales|feathers)(_|$)/,
+
+        // Clothing, underwear, footwear and costumes
+        /(^|_)(clothing|clothes|outfit|costume|uniform|dress|skirt|shirt|blouse|jacket|coat|sweater|hoodie|armor|bikini|swimsuit|lingerie|underwear|panties|panty|bra|stockings|stocking|thighhighs|thigh_highs|socks|shoes|boots|gloves|hat|hood|cape|kimono|school_uniform|maid|cosplay|leotard|bodysuit|garter|corset|pantyhose|tights|shorts|jeans|pants|apron|necktie|scarf|sleeves|collar|neckline|cleavage)(_|$)/,
+
+        // Accessories and ornaments
+        /(^|_)(accessories|jewelry|earrings|necklace|choker|bracelet|ring|ribbon|bow|glasses|goggles|piercing|hairpin|brooch|badge|ornament|headwear|handwear)(_|$)/,
+
+        // Appearance colors
+        /(^|_)(red|blue|green|yellow|purple|pink|black|white|silver|gray|grey|blonde|brown|orange|golden)_(hair|eyes|eye|skin|horns|horn|wings|tail|fur|feathers)(_|$)/
+    ];
+
+    return appearancePatterns.some(pattern => pattern.test(t));
+}
+function isBodyShapeTag(tag) {
+    const t = normalizeTag(tag);
+
+    return /(^|_)(breasts|breast|bust|chest|cleavage|hips|hip|butt|buttocks|ass|thighs|thigh|waist|wide_hips|narrow_waist|curvy|body_shape|flat_chest|small_breasts|medium_breasts|large_breasts|huge_breasts)(_|$)/.test(t);
+}
+
+function isForbiddenTag(tag) {
+    const t = normalizeTag(tag);
+
+    const exactBlocked = new Set([
+        "artist",
+        "patreon",
+        "twitter",
+        "web_address",
+        "username",
+        "watermark",
+        "signature",
+        "logo",
+        "copyright"
+    ]);
+
+    if (exactBlocked.has(t)) return true;
+
+    // Remove censoring / blur artifacts from recognition, including compound tags.
+    // "uncensored" is intentionally NOT matched.
+    if (/(^|_)(censor|censored|censoring|mosaic|pixel|pixelated|pixelation|blur|blurred|blurring|black_bar|censor_bar|bar_censor)(_|$)/.test(t)) {
+        return true;
+    }
+
+    return /(^|_)(watermark|signature|web_address|username)(_|$)/.test(t);
+}
+
+// Enrich imported tags with Danbooru categories.
+// Danbooru: 1 = artist, 3 = copyright/franchise, 4 = character.
+// Unknown tags are deliberately kept so useful scene details are not lost.
+async function lookupDanbooruTagCategories(tags) {
+    const categories = new Map();
+    const batchSize = 80;
+
+    try {
+        for (let i = 0; i < tags.length; i += batchSize) {
+            const batch = tags.slice(i, i + batchSize);
+            const params = new URLSearchParams();
+            params.set("search[name]", batch.join(","));
+            params.set("limit", "1000");
+
+            const response = await fetchWithTimeout(
+                `https://danbooru.donmai.us/tags.json?${params.toString()}`,
+                {},
+                15000
+            );
+
+            if (!response.ok) {
+                throw new Error(`Danbooru API returned HTTP ${response.status}`);
+            }
+
+            const records = await response.json();
+            for (const record of records) {
+                if (record?.name && Number.isInteger(record.category)) {
+                    categories.set(normalizeTag(record.name), record.category);
+                }
+            }
+        }
+
+        console.log(
+            `[Ult_generation] Danbooru categories found: ${categories.size}/${tags.length}`
+        );
+    } catch (error) {
+        console.warn(
+            "[Ult_generation] Danbooru lookup unavailable; unknown tags will be preserved:",
+            error
+        );
+    }
+
+    return categories;
+}
+
+async function extractTags(entry) {
     const outputs = entry?.outputs || {};
-    let allText = "";
-    const candidates = [...collectStrings(outputs[ANALYZE_NODE_ID]), ...collectStrings(outputs)];
-    for (const text of candidates) allText += text + ", ";
+
+    const candidates = [
+        ...collectStrings(outputs[ANALYZE_NODE_ID]),
+        ...collectStrings(outputs)
+    ];
+
+    const allText = candidates.join(", ");
     if (!allText.trim()) return null;
 
     let activeCharacterName = "";
-    try { activeCharacterName = getActiveCharacterName(); }
-    catch (error) { console.warn("[Ult_generation] Could not read active character for tag filtering:", error); }
+
+    try {
+        activeCharacterName = getActiveCharacterName();
+    } catch (error) {
+        console.warn(
+            "[Ult_generation] Could not read active character for tag filtering:",
+            error
+        );
+    }
 
     const rawTags = allText.split(/[,，\n]/);
+
     const uniqueTags = new Set();
-    const removeKeywords = [
-        "artist", "patreon", "twitter", "web_address", "username", "watermark", "signature", "logo", "copyright",
-        "censored", "censor", "mosaic", "bar_censor", "pixelated"
-    ];
+    const candidateTags = [];
 
     const mainTags = [];
-    const bodyShapeTags = [];
-    const appearanceTags = [];
-
-    const bodyShapeKeywords = [
-        "breasts", "breast", "bust", "chest", "cleavage", "hips", "hip", "butt", "buttocks",
-        "ass", "thighs", "thigh", "waist", "wide_hips", "narrow_waist", "curvy", "body_shape"
-    ];
-    const appearanceKeywords = [
-        "hair", "eyes", "eyebrow", "eyebrows", "bangs", "braid", "twintail", "ponytail", "ahoge",
-        "nail", "nails", "nail_polish", "skin", "freckles", "mole", "makeup", "lipstick", "eyelashes",
-        "eye_color", "hair_color", "skin_tone"
-    ];
+    const removedAppearanceTags = [];
 
     for (const rawTag of rawTags) {
-        const cleanTag = normalizeTag(rawTag);
-        if (!cleanTag) continue;
-        if (cleanTag.startsWith("rating:")) continue;
-        if (removeKeywords.some(keyword => cleanTag.includes(keyword))) continue;
-        if (isIdentityTag(cleanTag, activeCharacterName)) continue;
-        if (uniqueTags.has(cleanTag)) continue;
-        uniqueTags.add(cleanTag);
+        const tag = normalizeTag(rawTag);
 
-        if (bodyShapeKeywords.some(keyword => cleanTag.includes(keyword))) {
-            bodyShapeTags.push(cleanTag);
-        } else if (appearanceKeywords.some(keyword => cleanTag.includes(keyword))) {
-            appearanceTags.push(cleanTag);
-        } else {
-            mainTags.push(cleanTag);
+        if (!tag) continue;
+        if (tag.startsWith("rating:")) continue;
+        if (isForbiddenTag(tag)) continue;
+        if (isIdentityTag(tag, activeCharacterName)) continue;
+        if (uniqueTags.has(tag)) continue;
+
+        uniqueTags.add(tag);
+        candidateTags.push(tag);
+    }
+
+    // Remove character, copyright/franchise and artist tags using Danbooru.
+    const categories = await lookupDanbooruTagCategories(candidateTags);
+    const removedIdentityTags = [];
+
+    for (const tag of candidateTags) {
+        const category = categories.get(tag);
+
+        if ([1, 3, 4].includes(category)) {
+            removedIdentityTags.push(`${tag} (category ${category})`);
+            continue;
         }
+
+        // Appearance is intentionally excluded: the character LoRA controls it.
+        if (isBodyShapeTag(tag) || isAppearanceTag(tag)) {
+            removedAppearanceTags.push(tag);
+            continue;
+        }
+
+        mainTags.push(tag);
     }
 
-    const allTags = [...mainTags, ...bodyShapeTags, ...appearanceTags];
-    const tagSet = new Set(allTags);
+    console.log(
+        `[Ult_generation] Removed Danbooru identity tags: ${removedIdentityTags.join(", ") || "none"}`
+    );
+    console.log(
+        `[Ult_generation] Removed appearance tags: ${removedAppearanceTags.join(", ") || "none"}`
+    );
+
+    // Keep scene/composition cleanup, without reintroducing appearance details.
     const suppressed = new Set();
-
-    const suppressIfMoreSpecificExists = (general, specific) => {
-        if (tagSet.has(general) && specific.some(tag => tagSet.has(tag))) suppressed.add(general);
-    };
-
-    suppressIfMoreSpecificExists("solo", ["1girl", "1boy", "2girls", "2boys"]);
-    suppressIfMoreSpecificExists("swimsuit", ["bikini", "white_bikini", "strapless_bikini"]);
-    suppressIfMoreSpecificExists("bikini", ["white_bikini", "strapless_bikini"]);
-    suppressIfMoreSpecificExists("strapless", ["strapless_bikini"]);
-
-    suppressIfMoreSpecificExists("breasts", ["flat_chest", "small_breasts", "medium_breasts", "large_breasts", "huge_breasts"]);
-    const breastSizeOrder = ["huge_breasts", "large_breasts", "medium_breasts", "small_breasts", "flat_chest"];
-    const presentBreastSizes = breastSizeOrder.filter(tag => tagSet.has(tag));
-    if (presentBreastSizes.length > 1) {
-        for (const tag of presentBreastSizes.slice(1)) suppressed.add(tag);
+    if (mainTags.includes("solo") && mainTags.some(tag => ["1girl", "1boy", "2girls", "2boys"].includes(tag))) {
+        suppressed.add("solo");
     }
 
-    const hairColourOrder = ["silver_hair", "white_hair", "grey_hair", "gray_hair"];
-    const presentHairColours = hairColourOrder.filter(tag => tagSet.has(tag));
-    if (presentHairColours.length > 1) {
-        for (const tag of presentHairColours.slice(1)) suppressed.add(tag);
-    }
+    const result = mainTags.filter(tag => !suppressed.has(tag));
 
-    suppressIfMoreSpecificExists("ribbon", ["blue_ribbon", "red_ribbon", "white_ribbon", "black_ribbon", "hair_ribbon"]);
-    suppressIfMoreSpecificExists("bow", ["hair_bow", "blue_bow", "red_bow", "white_bow", "black_bow"]);
-
-    const filteredMainTags = mainTags.filter(tag => !suppressed.has(tag));
-    const filteredBodyShapeTags = bodyShapeTags.filter(tag => !suppressed.has(tag));
-    const filteredAppearanceTags = appearanceTags.filter(tag => !suppressed.has(tag));
-    const result = [...filteredMainTags, ...filteredBodyShapeTags, ...filteredAppearanceTags];
-
-    // Plain-text logs are intentionally used so they are easy to read in the browser console.
     console.log(`[Ult_generation] Character: ${activeCharacterName}`);
     console.log(`[Ult_generation] Removed redundancies: ${[...suppressed].join(", ") || "none"}`);
-    console.log(`[Ult_generation] Main tags: ${filteredMainTags.join(", ")}`);
-    console.log(`[Ult_generation] Body shape tags: ${filteredBodyShapeTags.join(", ")}`);
-    console.log(`[Ult_generation] Appearance tags: ${filteredAppearanceTags.join(", ")}`);
+    console.log(`[Ult_generation] Scene tags: ${result.join(", ")}`);
+
     return result.join(", ");
 }
 
@@ -463,7 +581,25 @@ function pickFile() {
     });
 }
 
-function promptForText(title, placeholder = "Describe what you want to see...", initialValue = "") {
+function getFavoriteTags() {
+    try {
+        const saved = localStorage.getItem(FAVORITE_TAGS_KEY);
+        if (saved === null) return [...DEFAULT_FAVORITE_TAGS];
+        const parsed = JSON.parse(saved);
+        return Array.isArray(parsed) ? [...new Set(parsed.map(normalizeTag).filter(Boolean))] : [...DEFAULT_FAVORITE_TAGS];
+    } catch (error) {
+        console.warn("[Ult_generation] Could not read favorite tags:", error);
+        return [...DEFAULT_FAVORITE_TAGS];
+    }
+}
+
+function saveFavoriteTags(tags) {
+    const normalized = [...new Set(tags.map(normalizeTag).filter(Boolean))];
+    localStorage.setItem(FAVORITE_TAGS_KEY, JSON.stringify(normalized));
+    return normalized;
+}
+
+function promptForText(title, placeholder = "Describe what you want to see...", initialValue = "", options = {}) {
     return new Promise(resolve => {
         const overlay = document.createElement("div");
         overlay.style.cssText = "position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.85); z-index: 99999; overflow-y: auto; -webkit-overflow-scrolling: touch;";
@@ -476,6 +612,104 @@ function promptForText(title, placeholder = "Describe what you want to see...", 
         textarea.placeholder = placeholder;
         textarea.value = initialValue;
         textarea.style.cssText = "min-height: 120px; padding: 10px; border-radius: 4px; border: 1px solid #333; background: #0a0a0a; color: white; resize: vertical; font-size: 16px; width: 100%; box-sizing: border-box;";
+
+        let favoriteTags = options.favoriteTags ? getFavoriteTags() : [];
+        const selectedFavorites = new Set();
+        let favoriteArea = null;
+
+        if (options.favoriteTags) {
+            favoriteArea = document.createElement("div");
+            favoriteArea.style.cssText = "display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid #333; border-radius: 8px;";
+            const favoriteTitle = document.createElement("div");
+            favoriteTitle.textContent = "Favorite tags — click to add";
+            favoriteTitle.style.cssText = "color: #ddd; font-size: 14px; font-weight: 600;";
+            const chips = document.createElement("div");
+            chips.style.cssText = "display: flex; flex-wrap: wrap; gap: 6px;";
+
+            const renderFavorites = () => {
+                chips.replaceChildren();
+                for (const tag of favoriteTags) {
+                    const chip = document.createElement("div");
+                    chip.style.cssText = "display: inline-flex; align-items: center; gap: 5px;";
+                    const selected = selectedFavorites.has(tag);
+
+                    if (options.favoriteCheckboxes) {
+                        const label = document.createElement("label");
+                        label.style.cssText = "display:inline-flex; align-items:center; gap:6px; padding:5px 8px; border:1px solid #444; border-radius:6px; color:#eee; cursor:pointer;";
+                        const checkbox = document.createElement("input");
+                        checkbox.type = "checkbox";
+                        checkbox.checked = selected;
+                        checkbox.style.cssText = "accent-color:#70a5ff;";
+                        checkbox.onchange = () => {
+                            if (checkbox.checked) selectedFavorites.add(tag);
+                            else selectedFavorites.delete(tag);
+                        };
+                        const tagText = document.createElement("span");
+                        tagText.textContent = tag;
+                        label.append(checkbox, tagText);
+                        chip.appendChild(label);
+                    } else {
+                        const addBtn = document.createElement("button");
+                        addBtn.type = "button";
+                        addBtn.textContent = tag;
+                        addBtn.style.cssText = `padding: 5px 9px; border-radius: 14px; border: 1px solid ${selected ? "#70a5ff" : "#555"}; background: ${selected ? "#29466e" : "#292929"}; color: white; cursor: pointer;`;
+                        addBtn.onclick = () => {
+                            if (selectedFavorites.has(tag)) selectedFavorites.delete(tag);
+                            else selectedFavorites.add(tag);
+                            renderFavorites();
+                        };
+                        chip.appendChild(addBtn);
+                    }
+
+                    const removeBtn = document.createElement("button");
+                    removeBtn.type = "button";
+                    removeBtn.textContent = "×";
+                    removeBtn.title = `Remove ${tag} from favorites`;
+                    removeBtn.style.cssText = "border: none; background: transparent; color: #aaa; cursor: pointer; font-size: 16px; padding: 0 2px;";
+                    removeBtn.onclick = () => {
+                        favoriteTags = saveFavoriteTags(favoriteTags.filter(item => item !== tag));
+                        selectedFavorites.delete(tag);
+                        renderFavorites();
+                    };
+                    chip.appendChild(removeBtn);
+                    chips.appendChild(chip);
+                }
+                if (!favoriteTags.length) {
+                    const empty = document.createElement("span");
+                    empty.textContent = "No favorite tags yet";
+                    empty.style.cssText = "color: #888; font-size: 13px;";
+                    chips.appendChild(empty);
+                }
+            };
+
+            const addRow = document.createElement("div");
+            addRow.style.cssText = "display: flex; gap: 6px;";
+            const favoriteInput = document.createElement("input");
+            favoriteInput.type = "text";
+            favoriteInput.placeholder = "Add a tag, e.g. lace_stockings";
+            favoriteInput.style.cssText = "flex: 1; min-width: 0; padding: 8px; border-radius: 4px; border: 1px solid #444; background: #0a0a0a; color: white;";
+            const addFavoriteBtn = document.createElement("button");
+            addFavoriteBtn.type = "button";
+            addFavoriteBtn.textContent = "Save tag";
+            addFavoriteBtn.className = "menu_button";
+            addFavoriteBtn.onclick = () => {
+                const tag = normalizeTag(favoriteInput.value);
+                if (!tag) return;
+                if (!favoriteTags.includes(tag)) favoriteTags = saveFavoriteTags([...favoriteTags, tag]);
+                favoriteInput.value = "";
+                renderFavorites();
+            };
+            favoriteInput.addEventListener("keydown", event => {
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    addFavoriteBtn.click();
+                }
+            });
+            addRow.append(favoriteInput, addFavoriteBtn);
+            favoriteArea.append(favoriteTitle, chips, addRow);
+            renderFavorites();
+        }
+
         const btnContainer = document.createElement("div");
         btnContainer.style.cssText = "display: flex; justify-content: flex-end; gap: 10px;";
         const cancelBtn = document.createElement("button");
@@ -483,11 +717,27 @@ function promptForText(title, placeholder = "Describe what you want to see...", 
         cancelBtn.className = "menu_button";
         cancelBtn.onclick = () => { document.body.removeChild(overlay); resolve(null); };
         const okBtn = document.createElement("button");
-        okBtn.textContent = "Generate";
+        okBtn.textContent = options.submitLabel || "Generate";
         okBtn.className = "menu_button";
-        okBtn.onclick = () => { document.body.removeChild(overlay); resolve(textarea.value.trim()); };
+        okBtn.onclick = () => {
+            const combined = [textarea.value, ...selectedFavorites].filter(Boolean).join(", ");
+            const unique = [];
+            const seen = new Set();
+            for (const raw of combined.split(/[,，\n]/)) {
+                const value = raw.trim();
+                const key = normalizeTag(value);
+                if (value && !seen.has(key)) {
+                    seen.add(key);
+                    unique.push(value);
+                }
+            }
+            document.body.removeChild(overlay);
+            resolve(unique.join(", "));
+        };
         btnContainer.append(cancelBtn, okBtn);
-        modal.append(header, textarea, btnContainer);
+        modal.append(header, textarea);
+        if (favoriteArea) modal.appendChild(favoriteArea);
+        modal.appendChild(btnContainer);
         overlay.appendChild(modal);
         document.body.appendChild(overlay);
         setTimeout(() => textarea.focus(), 100);
@@ -503,7 +753,7 @@ async function analyzeImage(file) {
     const imageName = await uploadImageToComfy(file);
     const promptId = await queuePrompt(WORKFLOW_ANALYZE, imageName);
     const entry = await waitForResult(promptId);
-    const tags = extractTags(entry);
+    const tags = await extractTags(entry);
     if (!tags) throw new Error("Tags not found.");
     return tags;
 }
@@ -513,9 +763,15 @@ async function handleAnalyze() {
         const file = await pickFile();
         if (!file) return;
         const tags = await analyzeImage(file);
-        const extraPrompt = await promptForText("Edit tags and generate", "Edit tags...", tags);
-        if (extraPrompt === null) return;
-        await doGenerate(extraPrompt);
+        const extraPrompt = await promptForText(
+            "Review imported scene tags",
+            "Remove anything you do not need, or add scene details...",
+            tags,
+            { favoriteTags: true, submitLabel: "Add to prompt" }
+        );
+        if (extraPrompt === null || !extraPrompt.trim()) return;
+        insertTags(extraPrompt);
+        if (window.toastr) toastr.success("Tags added to the chat prompt.");
     } catch (error) {
         console.error("Ult_generation:", error);
         if (window.toastr) toastr.error(`Analysis error: ${error.message}`);
@@ -543,6 +799,93 @@ async function handleGenerateText() {
         console.error("Ult_generation:", error);
         if (window.toastr) toastr.error(`Generation error: ${error.message}`);
     }
+}
+
+async function handleGenerateFromMessage(messageText) {
+    try {
+        const sceneText = String(messageText ?? "").trim();
+        if (!sceneText) {
+            throw new Error("The selected bot message contains no readable text.");
+        }
+
+        const scenePrompt = await promptForText(
+            "Generate scene from bot message",
+            "The scene from the selected bot message will appear here. Edit it if needed...",
+            sceneText,
+            { favoriteTags: true, favoriteCheckboxes: true, submitLabel: "Generate scene" }
+        );
+
+        if (scenePrompt === null || !scenePrompt.trim()) return;
+        await doGenerate(scenePrompt);
+    } catch (error) {
+        console.error("[Ult_generation] Generate from bot message error:", error);
+        if (window.toastr) toastr.error(`Scene generation error: ${error.message}`);
+    }
+}
+
+function getTextFromMessageElement(messageElement, messageObject) {
+    // Prefer rendered text so HTML/formatting markup is not sent to the image prompt.
+    const textElement = messageElement.querySelector(".mes_text");
+    const renderedText = (textElement?.innerText || textElement?.textContent || "").trim();
+    if (renderedText) return renderedText;
+
+    const source = messageObject?.mes;
+    return typeof source === "string" ? source.trim() : "";
+}
+
+function addGenerateFromBotMessageButtons() {
+    const chat = document.getElementById("chat");
+    if (!chat) return;
+
+    const context = getContext();
+    for (const messageElement of chat.querySelectorAll(".mes")) {
+        if (messageElement.querySelector(".ult-generate-from-message")) continue;
+
+        const rawIndex = messageElement.getAttribute("mesid")
+            ?? messageElement.getAttribute("data-mesid");
+        const messageIndex = Number.parseInt(rawIndex, 10);
+        if (!Number.isInteger(messageIndex) || messageIndex < 0) continue;
+
+        const messageObject = context.chat?.[messageIndex];
+        if (!messageObject || messageObject.is_user || messageObject.is_system) continue;
+
+        const messageText = getTextFromMessageElement(messageElement, messageObject);
+        if (!messageText) continue;
+
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "menu_button ult-generate-from-message";
+        button.title = "Generate an image from this bot message";
+        button.setAttribute("aria-label", "Generate image from this bot message");
+        button.innerHTML = '<i class="fa-solid fa-image"></i> <span>Generate scene</span>';
+        button.style.cssText = "display:inline-flex; align-items:center; gap:5px; margin:3px; padding:3px 7px; font-size:12px;";
+        button.addEventListener("click", event => {
+            event.preventDefault();
+            event.stopPropagation();
+            const latestContext = getContext();
+            const latestMessage = latestContext.chat?.[messageIndex];
+            const latestText = getTextFromMessageElement(messageElement, latestMessage) || messageText;
+            handleGenerateFromMessage(latestText);
+        });
+
+        const toolbar = messageElement.querySelector(".mes_buttons, .extraMesButtons");
+        if (toolbar) {
+            toolbar.appendChild(button);
+        } else {
+            const messageBlock = messageElement.querySelector(".mes_block") || messageElement;
+            messageBlock.appendChild(button);
+        }
+    }
+}
+
+function observeChatForSceneButtons() {
+    const chat = document.getElementById("chat");
+    if (!chat || chat.dataset.ultSceneObserver === "true") return;
+    chat.dataset.ultSceneObserver = "true";
+
+    addGenerateFromBotMessageButtons();
+    const observer = new MutationObserver(() => addGenerateFromBotMessageButtons());
+    observer.observe(chat, { childList: true, subtree: true });
 }
 
 async function doGenerate(tags) {
@@ -620,7 +963,7 @@ function addWandButton() {
     item3.onmouseover = () => item3.style.background = "#333";
     item3.onmouseout = () => item3.style.background = "transparent";
     item3.onclick = () => { dropdown.style.display = "none"; handleGenerateText(); };
-    dropdown.append(item1, item2, item3);
+    dropdown.append(item2, item1, item3);
     let isOpen = false;
     btn.onclick = e => { e.stopPropagation(); isOpen = !isOpen; dropdown.style.display = isOpen ? "block" : "none"; };
     document.addEventListener("click", () => { if (isOpen) { isOpen = false; dropdown.style.display = "none"; } });
@@ -671,4 +1014,6 @@ function addExtensionUI() {
 jQuery(() => {
     addExtensionUI();
     setTimeout(addWandButton, 1000);
+    setTimeout(observeChatForSceneButtons, 1200);
+    document.addEventListener("DOMContentLoaded", observeChatForSceneButtons, { once: true });
 });
