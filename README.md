@@ -2,9 +2,11 @@
 🖥️ A self-hosted Windows AI roleplay and image-generation stack. NoPaywall_AI_Roleplay brings together Ollama, SillyTavern, and ComfyUI so you can chat with character cards and generate images locally, without depending on a paid hosted roleplay service.
 
 The setup is designed with modest NVIDIA hardware in mind. The project has been used on an RTX 3070 Ti with 8 GB of VRAM; actual performance and the models you can run depend on your settings and available memory.
+🚀 Quick character setup: once SillyTavern, Ollama, and ComfyUI are installed and connected, getting a character chat ready is simple: install the Ult_generation extension, download that character's LoRA from Civitai, and import the character card from Chub.ai. Name the LoRA file to match the character card's name and place it in ComfyUI/models/loras/. Open the character's individual chat in SillyTavern — the extension will automatically find the matching LoRA for image generation. See the installation notes below for the exact filename rules.
+
 This repository contains custom integration code and setup notes. SillyTavern, Ollama, ComfyUI, model files, and third-party extensions/nodes remain separate projects and retain their own licenses.
 
-## ❤️ Support the project
+❤️ Support the project
 
 If you find this project useful, you can support its development:
 
@@ -98,10 +100,17 @@ Place your image-generation checkpoint in:
 ComfyUI/models/checkpoints/
 Place character LoRA files in:
 ComfyUI/models/loras/
-For automatic character LoRA selection, name each LoRA file so its basename matches the corresponding SillyTavern character name. For example:
-Character Name.png   (character card name: Character Name)
+For automatic character LoRA selection, the LoRA filename (without its extension) must match the corresponding SillyTavern character card name. The safest option is to use the exact same name:
+Character Name.png   (SillyTavern character card name)
 Character Name.safetensors
-Avoid multiple LoRA files that normalize to the same character name: the extension will stop if the match is ambiguous.
+How filename matching works: Ult_generation normalizes both names before comparing them: it ignores letter case and removes spaces and all characters other than Unicode letters and numbers. This means separators and punctuation do not need to match. For example, if the character card is named Miyabi Hoshimi, all of these LoRA filenames normalize to the same name:
+Miyabi Hoshimi.safetensors
+Miyabi_Hoshimi.safetensors
+Miyabi-Hoshimi.safetensors
+Miyabi (Hoshimi).safetensors
+Letters (including non-English letters) and numbers are used for matching. Common filename symbols such as spaces, _, -, ., (), [], {}, +, &, !, @, #, $, %, ,, and ; are allowed in Windows filenames and are ignored by the match logic. Windows does not allow < > : " / \ | ? * or control characters; a filename must not end with a space or period.
+
+The extension first looks for an exact normalized match; if none exists, it also accepts a filename whose normalized name starts with the character name. Keep the character name at the beginning of the LoRA filename and avoid extra LoRAs with the same normalized name or prefix. If more than one file matches, generation is stopped rather than choosing one at random.
 
 If your checkout contains the companion LoRA metadata node, copy its folder into:
 ComfyUI/custom_nodes/
