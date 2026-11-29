@@ -4,10 +4,12 @@
 The setup is designed with modest NVIDIA hardware in mind. The project has been used on an RTX 3070 Ti with 8 GB of VRAM; actual performance and the models you can run depend on your settings and available memory.
 This repository contains custom integration code and setup notes. SillyTavern, Ollama, ComfyUI, model files, and third-party extensions/nodes remain separate projects and retain their own licenses.
 
-❤️ Support the project
-If this project is useful to you, you can support its development here:
-- Boosty
-- Tribute
+## ❤️ Support the project
+
+If you find this project useful, you can support its development:
+
+- ☕ [Support me on Boosty](https://boosty.to/wetlabac)
+- ❤️ [Support me on Tribute](https://web.tribute.tg/e/1Pz)
 
 ✨ Features
 - Local text generation: run compatible language models through Ollama and connect them to SillyTavern.
